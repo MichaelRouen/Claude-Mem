@@ -1,7 +1,9 @@
+import { teamCategories } from '../../../../shared/team-categories.js';
 import { recoverTeamDefault } from '../../../../shared/teambrain-default.js';
 import express, { Request, Response } from 'express';
 import { z } from 'zod';
 import { logger } from '../../../../utils/logger.js';
+import { starterFolders } from '../../../../shared/team-folder-catalog.js';
 import {
   clearTeamApps, heldSince, isTeamProject, mergeTeamAppChoices, readTeamApps, sharedProjects, withMemberships, writeTeamApps, type TeamApps,
 } from '../../../../shared/team-apps.js';
@@ -177,7 +179,10 @@ export class TeamSharingRoutes extends BaseRouteHandler {
     connection: TeamBrainConnection,
   ): TeamSharing {
     const shared = team.broadcasting ? team.projects : [];
-    const allNames = [...work.projects, ...(shared ?? [])];
+    const catalog = team.folderCatalog?.folders ?? starterFolders;
+    const keys = teamCategories(connection.teambrainUrl, team);
+    const labels = new Map(keys.map((key, i) => [key, catalog[i].name]));
+    const allNames = [...work.projects, ...(shared ?? []), ...(team.folderCatalog ? keys : [])];
     const knownSingleSegments = singleSegmentProjects(allNames);
     const folderKeyOf = (name: string): string => teamProjectFolderKey(name, knownSingleSegments);
     // Path-mode worktrees (<repo>/<worktree>) fold into <repo> when <repo> exists as a single-segment folder;
@@ -212,6 +217,7 @@ export class TeamSharingRoutes extends BaseRouteHandler {
         }
       }
     }
+    const retiredCategoryPattern = /^tb-[0-9a-f]{16}-[a-z0-9-]+$/i;
     const sortedFolders: TeamSharingFolder[] = [...folders]
       .sort(([, a], [, b]) => {
         if (a.lastObservedAt !== null && b.lastObservedAt !== null && a.lastObservedAt !== b.lastObservedAt) {
@@ -221,17 +227,28 @@ export class TeamSharingRoutes extends BaseRouteHandler {
         if (a.lastObservedAt === null && b.lastObservedAt !== null) return 1;
         return a.order - b.order;
       })
-      .map(([key, entry]) => ({
-        key,
-        label: entry.label,
-        ...(work.projectStats ? { observationCount: entry.observationCount, lastObservedAt: entry.lastObservedAt } : {}),
-        ...(isTempOrFixtureFolder(entry.label) ? { isTempOrFixture: true } : {}),
-      }));
+      .map(([key, entry]) => {
+        const catalogLabel = labels.get(key);
+        const retiredLabel = !catalogLabel && retiredCategoryPattern.test(entry.label) ? 'Removed team folder' : undefined;
+        const teamFolder = catalogLabel !== undefined || retiredLabel !== undefined;
+        return {
+          key,
+          label: catalogLabel ?? retiredLabel ?? entry.label,
+          project: entry.label,
+          ...(teamFolder ? { teamFolder: true } : {}),
+          ...(work.projectStats ? { observationCount: entry.observationCount, lastObservedAt: entry.lastObservedAt } : {}),
+          ...(isTempOrFixtureFolder(entry.label) ? { isTempOrFixture: true } : {}),
+        };
+      });
     const teamChoices = saved?.byTeam?.[team.id]
       ?? (saved?.teams.includes(team.id) && !saved.byTeam ? saved.apps : undefined);
     return {
       configured: true,
       chosen: saved !== null,
+      ...(team.folderCatalog ? {
+        catalog: team.folderCatalog,
+        canEditFolders: !team.folderCatalogReadOnly && (team.role === 'owner' || team.role === 'admin'),
+      } : {}),
       team: { id: team.id, name: team.name },
       ...(teams.length > 1 ? { teams: teamLabels(teams) } : {}),
       projects: shared && [...new Set(shared.map(folderKeyOf))],
